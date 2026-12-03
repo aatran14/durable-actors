@@ -43,11 +43,18 @@ fn credentials_are_scoped_to_one_actor_and_its_deployed_code() -> Result<()> {
                     Permissions::OBJECT_VIEWER
                 ),
             ],
-            state: vec![rule(
-                "authority",
-                crate::storage_paths::snapshots(&actor)?,
-                Permissions::OBJECT_VIEWER | Permissions::OBJECT_CREATOR
-            )],
+            state: vec![
+                rule(
+                    "authority",
+                    super::super::rapid::base::prefix(&crate::storage_paths::snapshots(&actor)?)?,
+                    Permissions::OBJECT_VIEWER
+                ),
+                rule(
+                    "authority",
+                    crate::storage_paths::snapshots(&actor)?,
+                    Permissions::OBJECT_VIEWER | Permissions::OBJECT_CREATOR
+                ),
+            ],
         }
     );
     for index in 0..1000 {

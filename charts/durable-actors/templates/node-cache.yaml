@@ -1,5 +1,5 @@
 {{- if .Values.nodeCache.enabled }}
-{{- $uploads := and .Values.nodeCache.googleServiceAccount (eq .Values.storage.mode "rapid") }}
+{{- $uploads := .Values.nodeCache.googleServiceAccount }}
 {{- if $uploads }}
 apiVersion: v1
 kind: ServiceAccount

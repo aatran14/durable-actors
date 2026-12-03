@@ -15,7 +15,7 @@ use super::{
 use crate::{
     actor::ActorKey,
     bucket::{
-        BucketSnapshots, GcsBucket, RapidSnapshots, RuntimeStorage, SnapshotStore, WarmStorage,
+        GcsBucket, RapidSnapshots, RuntimeStorage, SnapshotStore, StandardSnapshots, WarmStorage,
         access::{HostStorageConfig, StorageToken, StorageTokens},
     },
     clock::{Clock, SystemClock},
@@ -139,7 +139,7 @@ impl HostStorage {
                 stop.clone(),
                 Some(actor),
             )?),
-            None => Arc::new(BucketSnapshots(Arc::new(state))),
+            None => Arc::new(StandardSnapshots::new(Arc::new(state))),
         };
         let objects = authority.clients().storage;
         let runtime = RuntimeStorage::new(Arc::new(authority), Arc::new(SystemClock))?
@@ -283,20 +283,14 @@ impl ActorStorage for HostStorage {
     }
 
     fn full_snapshots(&self) -> Option<Duration> {
-        // Rapid checkpoints keep restores short, so its write path never carries a full copy.
-        match self.runtime.persistence.rapid_settings() {
-            Some(_) => None,
-            None => Some(crate::litestream::FULL_SNAPSHOT_INTERVAL),
-        }
+        // Bases keep restores short on both stores, so no write carries a full copy.
+        None
     }
 
     fn resume_parent(
         &self,
         head: &crate::storage::SnapshotRef,
     ) -> Result<Option<crate::storage::SnapshotRef>> {
-        if self.runtime.persistence.rapid_settings().is_none() {
-            return Ok(None);
-        }
         Ok(Some(head.clone()))
     }
 

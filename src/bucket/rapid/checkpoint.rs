@@ -135,7 +135,7 @@ impl LogStorage {
 }
 
 /// Downloads `base` to `path`, if both are given, and returns how long it took.
-async fn download_base(
+pub(crate) async fn download_base(
     base: Option<&super::base::SqliteBase>,
     path: Option<&std::path::Path>,
 ) -> Result<Option<(tempfile::TempDir, f64)>> {
@@ -377,7 +377,7 @@ impl SnapshotHistory for LogHistory<'_> {
 
 /// Tracks what was logged since the newest base, to tell at sleep whether a new one is due.
 #[derive(Default)]
-pub(super) struct Progress {
+pub(crate) struct Progress {
     based: bool,
     resumed_at: u64,
     previous_bytes: u64,

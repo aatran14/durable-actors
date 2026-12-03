@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 mod archive;
 pub(crate) mod base;
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod frame;
 mod gcs;
 mod index;

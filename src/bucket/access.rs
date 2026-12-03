@@ -310,7 +310,11 @@ fn state_rules(
     let snapshots = Permissions::OBJECT_VIEWER | Permissions::OBJECT_CREATOR;
     let prefix = crate::storage_paths::snapshots(actor)?;
     Ok(match persistence {
-        super::SnapshotStoreConfig::Local => vec![rule(bucket, prefix, snapshots)],
+        // Bases are named as in Rapid's archive, outside the snapshot paths; hosts only read them.
+        super::SnapshotStoreConfig::Local => vec![
+            rule(bucket, super::rapid::base::prefix(&prefix)?, Permissions::OBJECT_VIEWER),
+            rule(bucket, prefix, snapshots),
+        ],
         super::SnapshotStoreConfig::Rapid {
             archive_bucket,
             buckets,

@@ -83,8 +83,17 @@ impl LogStorage {
         head: &SnapshotRef,
         version: u64,
     ) -> Result<Option<SqliteBase>> {
-        newest_listed(&self.archive, &actor_prefix(head)?, version).await
+        base_at_or_below(&self.archive, head, version).await
     }
+}
+
+/// The newest base in `bucket` of the actor that owns `head`, at or below `version`.
+pub(crate) async fn base_at_or_below(
+    bucket: &Arc<dyn Bucket>,
+    head: &SnapshotRef,
+    version: u64,
+) -> Result<Option<SqliteBase>> {
+    newest_listed(bucket, &actor_prefix(head)?, version).await
 }
 
 /// The newest base of `actor` in `archive` whatever its head: bases exist only for published

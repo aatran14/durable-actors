@@ -1,7 +1,7 @@
 use super::recovery;
 use super::{Bucket, replace};
 use crate::payload::Payload;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -238,6 +238,198 @@ impl SnapshotStore for BucketSnapshots {
             "conflicting immutable snapshot"
         );
         Ok(())
+    }
+}
+
+/// A host's Standard GCS store. A wake appends to the history it restored instead of starting a
+/// new one, so each write uploads only its change. What was logged since the actor's newest base
+/// is sealed at sleep, and a base is due by the same rule as Rapid's (`Progress::seal`): when
+/// none exists yet, logged deltas reach the base's size (min 1 MiB), or versions hit the cap
+/// (256–4096, scaled by base size).
+pub(crate) struct StandardSnapshots {
+    snapshots: BucketSnapshots,
+    session: tokio::sync::Mutex<Option<StandardSession>>,
+}
+
+struct StandardSession {
+    stream: crate::storage::StateStream,
+    latest: Option<crate::storage::SnapshotRef>,
+    version: u64,
+    progress: super::rapid::checkpoint::Progress,
+}
+
+impl StandardSnapshots {
+    pub(crate) fn new(bucket: Arc<dyn Bucket>) -> Self {
+        Self {
+            snapshots: BucketSnapshots(bucket),
+            session: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn restore_from(
+        &self,
+        snapshot: crate::storage::VerifiedSnapshot,
+        base: Option<super::SqliteBase>,
+        download: Option<&std::path::Path>,
+    ) -> Result<recovery::ResolvedSqlite> {
+        let mut history = recovery::StoredHistory(&self.snapshots);
+        let (resolved, downloaded) = tokio::join!(
+            recovery::resolve(&mut history, snapshot, base.clone()),
+            super::rapid::checkpoint::download_base(base.as_ref(), download)
+        );
+        let mut resolved = resolved?;
+        if let (Some((dir, _)), Some(base), Some(path)) =
+            (downloaded?, resolved.base.as_mut(), download)
+        {
+            tokio::fs::rename(dir.path().join("base.sqlite"), path).await?;
+            base.downloaded = Some(path.to_owned());
+        }
+        Ok(resolved)
+    }
+}
+
+#[async_trait]
+impl SnapshotStore for StandardSnapshots {
+    async fn get(&self, object: &str) -> Result<Option<Payload>> {
+        self.snapshots.get(object).await
+    }
+
+    async fn restore_sqlite(
+        &self,
+        snapshot: crate::storage::VerifiedSnapshot,
+        bases: Bases,
+        download: Option<&std::path::Path>,
+    ) -> Result<recovery::RestoredSqlite> {
+        let head = snapshot.reference.clone();
+        let bucket = &self.snapshots.0;
+        let base = match bases {
+            Bases::Newest(Some(base)) if base.name.version <= head.state_version => Some(base),
+            Bases::Newest(_) => {
+                super::rapid::base::base_at_or_below(bucket, &head, head.state_version)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(error = %format!("{error:#}"), "SQLite bases unavailable; restoring from history");
+                        None
+                    })
+            }
+            Bases::Below(version) => match version.checked_sub(1) {
+                Some(version) => {
+                    super::rapid::base::base_at_or_below(bucket, &head, version).await?
+                }
+                None => None,
+            },
+        };
+        let restored = match base {
+            Some(base) => match self
+                .restore_from(snapshot.clone(), Some(base.clone()), download)
+                .await
+            {
+                Ok(restored) => restored,
+                Err(error) => {
+                    tracing::warn!(base = base.key, error = %format!("{error:#}"), "SQLite restore from base failed");
+                    self.restore_from(snapshot, None, download).await?
+                }
+            },
+            None => self.restore_from(snapshot, None, download).await?,
+        };
+        if let Some(session) = self.session.lock().await.as_mut() {
+            let base = restored.base.as_ref().map(|base| base.name);
+            session.progress.restored(restored.progress, base);
+        }
+        Ok(recovery::RestoredSqlite {
+            sqlite: restored.sqlite,
+            progress: restored.progress,
+            base: restored.base,
+        })
+    }
+
+    async fn restored_elsewhere(
+        &self,
+        _snapshot: &crate::storage::VerifiedSnapshot,
+        progress: recovery::CheckpointProgress,
+        base: Option<super::BaseName>,
+    ) -> Result<()> {
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.progress.restored(progress, base);
+        }
+        Ok(())
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.snapshots.list(prefix).await
+    }
+
+    async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
+        self.snapshots.latest(prefix).await
+    }
+
+    async fn put(&self, object: &str, bytes: Payload) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let reference = match session.as_ref() {
+            Some(session) => Some(session.stream.snapshot(&bytes)?),
+            None => None,
+        };
+        let size = bytes.len();
+        self.snapshots.put(object, bytes).await?;
+        if let (Some(session), Some(reference)) = (session.as_mut(), reference) {
+            session.version = reference.state_version;
+            session.latest = Some(reference);
+            session.progress.logged(size as u64);
+        }
+        Ok(())
+    }
+
+    async fn start(
+        &self,
+        stream: &crate::storage::StateStream,
+        resume: Option<(&crate::storage::SnapshotRef, recovery::CheckpointProgress)>,
+    ) -> Result<()> {
+        let mut session = self.session.lock().await;
+        ensure!(session.is_none(), "snapshot stream is already activated");
+        *session = Some(StandardSession {
+            stream: stream.clone(),
+            latest: resume.map(|(head, _)| head.clone()),
+            version: stream.base_version,
+            progress: super::rapid::checkpoint::Progress::resume(
+                resume.map(|(_, progress)| progress).unwrap_or_default(),
+                stream.base_version,
+            ),
+        });
+        Ok(())
+    }
+
+    async fn finish(
+        &self,
+        stream: &crate::storage::StateStream,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Option<recovery::CheckpointProgress>> {
+        let mut session = self.session.lock().await;
+        let active = session
+            .as_mut()
+            .context("snapshot stream is not activated")?;
+        ensure!(
+            active.stream == *stream,
+            "cannot finish another snapshot stream"
+        );
+        // A session that reopened a parked database never listed the actor's bases.
+        if !active.progress.based()
+            && let Some(head) = &active.latest
+        {
+            match super::rapid::base::base_at_or_below(
+                &self.snapshots.0,
+                head,
+                head.state_version,
+            )
+            .await
+            {
+                Ok(base) => active.progress.found(base.map(|base| base.name)),
+                Err(error) => tracing::warn!(error = %format!("{error:#}"),
+                    "SQLite bases unavailable; a base is due"),
+            }
+        }
+        let progress = active.progress.seal(active.version);
+        *session = None;
+        Ok(Some(progress))
     }
 }
 

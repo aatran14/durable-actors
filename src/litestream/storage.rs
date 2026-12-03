@@ -142,10 +142,24 @@ impl SqliteCapture {
         full_snapshots: Option<Duration>,
         resume: bool,
     ) -> Result<Self> {
+        Self::restore_onto(directory, replication, None, files, txid, full_snapshots, resume).await
+    }
+
+    /// Like `restore`, starting from `base` when the history read stopped at one: `files` then
+    /// hold only the changes after it.
+    pub(crate) async fn restore_onto(
+        directory: CaptureDirectory,
+        replication: Arc<dyn Replicator>,
+        base: Option<&SqliteBase>,
+        files: &[LtxFile],
+        txid: u64,
+        full_snapshots: Option<Duration>,
+        resume: bool,
+    ) -> Result<Self> {
         restore_database(
             replication.as_ref(),
             directory.database(),
-            None,
+            base,
             files,
             txid,
         )

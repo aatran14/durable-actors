@@ -505,9 +505,10 @@ impl DatabaseSession {
             return self.restore_in_slot(storage, loaded, resume, slot).await;
         }
         let restored = self.storage.read_sqlite(loaded).await?;
-        let capture = SqliteCapture::restore(
+        let capture = SqliteCapture::restore_onto(
             emptied(slot.as_deref()).await?,
             self.replication.clone(),
+            restored.base.as_ref(),
             &restored.sqlite.files,
             restored.sqlite.txid,
             full_snapshots,
